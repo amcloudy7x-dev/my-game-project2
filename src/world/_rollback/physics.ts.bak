@@ -1,0 +1,107 @@
+import * as THREE from 'three';
+import type { TerrainCollider } from './terrain';
+import type { ObstacleCollider } from './types';
+
+export function resolveHorizontalObstacles(
+  pos: THREE.Vector3,
+  actorRadius: number,
+  colliders: readonly ObstacleCollider[],
+): void {
+  for (let i = 0; i < colliders.length; i++) {
+    const c = colliders[i];
+    if (pos.y > c.minY + c.height) continue;
+
+    const dx = pos.x - c.x;
+    const dz = pos.z - c.z;
+    const minDist = actorRadius + c.radius;
+    const distSq = dx * dx + dz * dz;
+
+    if (distSq < minDist * minDist) {
+      const dist = Math.sqrt(distSq);
+      if (dist > 0.0001) {
+        const push = minDist - dist;
+        pos.x += (dx / dist) * push;
+        pos.z += (dz / dist) * push;
+      } else {
+        pos.x += minDist;
+      }
+    }
+  }
+}
+
+export function resolveCameraCollision(
+  pivot: THREE.Vector3,
+  desiredCamPos: THREE.Vector3,
+  terrain: TerrainCollider,
+  colliders: readonly ObstacleCollider[],
+  outPos: THREE.Vector3,
+): void {
+  outPos.copy(desiredCamPos);
+
+  const dirX = desiredCamPos.x - pivot.x;
+  const dirY = desiredCamPos.y - pivot.y;
+  const dirZ = desiredCamPos.z - pivot.z;
+  const totalDist = Math.hypot(dirX, dirY, dirZ);
+
+  if (totalDist < 0.05) return;
+
+  const invDist = 1 / totalDist;
+  const rayX = dirX * invDist;
+  const rayY = dirY * invDist;
+  const rayZ = dirZ * invDist;
+
+  let clampedDist = totalDist;
+
+  // Check ray against major trunk/rock cylinder obstacles
+  for (let i = 0; i < colliders.length; i++) {
+    const c = colliders[i];
+    const r = c.radius + 0.25;
+    const ox = pivot.x - c.x;
+    const oz = pivot.z - c.z;
+
+    const a = rayX * rayX + rayZ * rayZ;
+    if (a < 0.0001) continue;
+    const b = 2 * (ox * rayX + oz * rayZ);
+    const cc = ox * ox + oz * oz - r * r;
+    const disc = b * b - 4 * a * cc;
+    if (disc < 0) continue;
+
+    const sqrtDisc = Math.sqrt(disc);
+    const t1 = (-b - sqrtDisc) / (2 * a);
+    if (t1 > 0.4 && t1 < clampedDist) {
+      const hitY = pivot.y + rayY * t1;
+      if (hitY >= c.minY && hitY <= c.minY + c.height) {
+        clampedDist = Math.max(0.85, t1 - 0.18);
+      }
+    }
+  }
+
+  // Sample terrain clearance along the ray from pivot to clampedDist
+  const steps = 8;
+  for (let s = 1; s <= steps; s++) {
+    const t = (clampedDist * s) / steps;
+    const sx = pivot.x + rayX * t;
+    const sy = pivot.y + rayY * t;
+    const sz = pivot.z + rayZ * t;
+    const groundY = terrain.getHeightAt(sx, sz) + 0.52;
+    if (sy < groundY) {
+      // Lift camera smoothly above terrain rather than snapping distance to zero
+      if (s === steps) {
+        outPos.set(sx, groundY, sz);
+        return;
+      }
+    }
+  }
+
+  outPos.set(
+    pivot.x + rayX * clampedDist,
+    pivot.y + rayY * clampedDist,
+    pivot.z + rayZ * clampedDist,
+  );
+
+  // Final strict terrain floor safety clamp
+  const minFloorY = terrain.getHeightAt(outPos.x, outPos.z) + 0.55;
+  if (outPos.y < minFloorY) {
+    outPos.y = minFloorY;
+  }
+}

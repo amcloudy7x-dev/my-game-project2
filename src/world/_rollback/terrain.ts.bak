@@ -1,0 +1,270 @@
+import * as THREE from 'three';
+import { smoothstep, ValueNoise2D } from './noise';
+import type { WorldRegionMap } from './regions';
+import type { QualityProfile, WorldConfig } from './types';
+
+export interface TerrainCollider {
+  getHeightAt(x: number, z: number): number;
+  getNormalAt(x: number, z: number, target?: THREE.Vector3): THREE.Vector3;
+  getSlopeAt(x: number, z: number): number;
+  getWorldHalfSize(): number;
+}
+
+function createTerrainDetailTexture(maxAnisotropy: number): THREE.CanvasTexture {
+  const size = 512;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+
+  if (ctx) {
+    // Neutral light base so vertex colors carry the biome palette accurately
+    ctx.fillStyle = '#efefef';
+    ctx.fillRect(0, 0, size, size);
+
+    let seed = 9187;
+    const rand = () => {
+      seed = (seed * 16807) % 2147483647;
+      return (seed - 1) / 2147483646;
+    };
+
+    for (let i = 0; i < 12000; i++) {
+      const x = rand() * size;
+      const y = rand() * size;
+      const r = 0.5 + rand() * 2.1;
+      const shade = rand();
+      ctx.fillStyle =
+        shade > 0.55
+          ? 'rgba(255, 255, 255, 0.16)'
+          : shade > 0.22
+            ? 'rgba(180, 188, 175, 0.16)'
+            : 'rgba(130, 138, 125, 0.14)';
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(42, 42);
+  tex.anisotropy = maxAnisotropy;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+export class TerrainSystem implements TerrainCollider {
+  public readonly mesh: THREE.Mesh;
+  private readonly geometry: THREE.PlaneGeometry;
+  private readonly material: THREE.MeshStandardMaterial;
+  private readonly detailTexture: THREE.CanvasTexture;
+  private readonly segments: number;
+  private readonly worldSize: number;
+  private readonly halfSize: number;
+  private readonly heights: Float32Array;
+
+  constructor(
+    config: WorldConfig,
+    quality: QualityProfile,
+    regions: WorldRegionMap,
+    maxAnisotropy: number,
+  ) {
+    this.worldSize = config.worldSize;
+    this.halfSize = config.worldSize * 0.5;
+    this.segments = quality.terrainSegments;
+
+    const baseNoise = new ValueNoise2D(config.seed + 7);
+    const valleyNoise = new ValueNoise2D(config.seed + 313);
+    const detailNoise = new ValueNoise2D(config.seed + 773);
+
+    const gridCols = this.segments + 1;
+    this.heights = new Float32Array(gridCols * gridCols);
+
+    this.geometry = new THREE.PlaneGeometry(
+      this.worldSize,
+      this.worldSize,
+      this.segments,
+      this.segments,
+    );
+    this.geometry.rotateX(-Math.PI / 2);
+
+    const pos = this.geometry.attributes.position as THREE.BufferAttribute;
+    const colors = new Float32Array(pos.count * 3);
+
+    // Palette matching Stylized Nature MegaKit tones
+    const colGrassland = new THREE.Color(0x638644);
+    const colWoodland = new THREE.Color(0x52753d);
+    const colDenseMoss = new THREE.Color(0x3a5a32);
+    const colClearing = new THREE.Color(0x70914c);
+    const colDirtPath = new THREE.Color(0x8b6e4e);
+    const colRockSlope = new THREE.Color(0x7b7d78);
+    const colHighlandSoil = new THREE.Color(0x697059);
+    const workColor = new THREE.Color();
+
+    const maxAmp = config.terrainHeight;
+
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i);
+      const z = pos.getZ(i);
+      const reg = regions.sample(x, z);
+
+      // 1. Broad rolling hills
+      const hills = baseNoise.fbm(x * 0.011, z * 0.011, 4, 2.0, 0.5);
+      // 2. Smooth valleys carving between hills
+      const valleyWave = Math.abs(valleyNoise.fbm(x * 0.0085 + 3.1, z * 0.0085 - 2.4, 2));
+      const valleyDip = (smoothstep(0.05, 0.45, valleyWave) - 0.5) * 0.55;
+      // 3. Elevated rocky highland ridge
+      const highlandLift =
+        reg.rockyHighlands * (0.42 + 0.58 * baseNoise.ridged(x * 0.015, z * 0.015, 3));
+      // 4. Subtle surface undulation
+      const micro = detailNoise.fbm(x * 0.045, z * 0.045, 2) * 0.09;
+
+      // 5. Distant rim hills near boundary to frame the world naturally
+      const edgeRatio = Math.max(Math.abs(x), Math.abs(z)) / this.halfSize;
+      const rimHills =
+        smoothstep(0.66, 0.98, edgeRatio) *
+        (0.55 + 0.45 * Math.max(0, baseNoise.fbm(x * 0.018 + 9, z * 0.018 - 5, 3)));
+
+      let h =
+        (hills * 0.55 + valleyDip * 0.45 + highlandLift * 0.9 + micro) * maxAmp +
+        rimHills * maxAmp * 1.15;
+
+      // Gentle flattening inside clearings and along winding paths so paths stay walkable
+      const flattenFactor = Math.max(reg.clearing * 0.68, reg.pathFactor * 0.55);
+      const smoothedBase = hills * 0.25 * maxAmp;
+      h = h * (1 - flattenFactor) + smoothedBase * flattenFactor;
+
+      pos.setY(i, h);
+      this.heights[i] = h;
+    }
+
+    this.geometry.computeVertexNormals();
+    const normAttr = this.geometry.attributes.normal as THREE.BufferAttribute;
+
+    // Assign multi-biome + slope-aware + path-aware vertex colors
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i);
+      const z = pos.getZ(i);
+      const ny = normAttr.getY(i);
+      const slope = 1 - Math.max(0, Math.min(1, ny));
+      const reg = regions.sample(x, z);
+      const colorVar = detailNoise.sample(x * 0.07, z * 0.07) * 0.05;
+
+      workColor.setRGB(
+        colDenseMoss.r * reg.denseForest +
+          colWoodland.r * reg.openWoodland +
+          colGrassland.r * reg.grassland +
+          colHighlandSoil.r * reg.rockyHighlands +
+          colClearing.r * reg.clearing,
+        colDenseMoss.g * reg.denseForest +
+          colWoodland.g * reg.openWoodland +
+          colGrassland.g * reg.grassland +
+          colHighlandSoil.g * reg.rockyHighlands +
+          colClearing.g * reg.clearing,
+        colDenseMoss.b * reg.denseForest +
+          colWoodland.b * reg.openWoodland +
+          colGrassland.b * reg.grassland +
+          colHighlandSoil.b * reg.rockyHighlands +
+          colClearing.b * reg.clearing,
+      );
+
+      // Blend dirt path
+      if (reg.pathFactor > 0.01) {
+        workColor.lerp(colDirtPath, reg.pathFactor * 0.9);
+      }
+
+      // Blend exposed rock on steeper slopes and rocky highland ridges
+      const rockMask = smoothstep(0.11, 0.3, slope + reg.rockyHighlands * 0.09);
+      if (rockMask > 0.01) {
+        workColor.lerp(colRockSlope, rockMask * 0.88);
+      }
+
+      colors[i * 3] = Math.max(0, Math.min(1, workColor.r + colorVar));
+      colors[i * 3 + 1] = Math.max(0, Math.min(1, workColor.g + colorVar));
+      colors[i * 3 + 2] = Math.max(0, Math.min(1, workColor.b + colorVar * 0.6));
+    }
+
+    this.geometry.setAttribute(
+      'color',
+      new THREE.BufferAttribute(colors, 3),
+    );
+    this.geometry.computeBoundingBox();
+    this.geometry.computeBoundingSphere();
+
+    this.detailTexture = createTerrainDetailTexture(maxAnisotropy);
+    this.material = new THREE.MeshStandardMaterial({
+      map: this.detailTexture,
+      vertexColors: true,
+      roughness: 0.93,
+      metalness: 0.0,
+    });
+
+    this.mesh = new THREE.Mesh(this.geometry, this.material);
+    this.mesh.receiveShadow = true;
+    this.mesh.castShadow = false;
+  }
+
+  public getWorldHalfSize(): number {
+    return this.halfSize;
+  }
+
+  public getHeightAt(x: number, z: number): number {
+    const u = Math.max(
+      0,
+      Math.min(0.99999, (x + this.halfSize) / this.worldSize),
+    );
+    const v = Math.max(
+      0,
+      Math.min(0.99999, (z + this.halfSize) / this.worldSize),
+    );
+
+    const gx = u * this.segments;
+    const gz = v * this.segments;
+
+    const ix = Math.floor(gx);
+    const iz = Math.floor(gz);
+    const fx = gx - ix;
+    const fz = gz - iz;
+
+    const cols = this.segments + 1;
+    const i00 = iz * cols + ix;
+    const i10 = i00 + 1;
+    const i01 = i00 + cols;
+    const i11 = i01 + 1;
+
+    const h00 = this.heights[i00];
+    const h10 = this.heights[i10];
+    const h01 = this.heights[i01];
+    const h11 = this.heights[i11];
+
+    const h0 = h00 + (h10 - h00) * fx;
+    const h1 = h01 + (h11 - h01) * fx;
+    return h0 + (h1 - h0) * fz;
+  }
+
+  public getNormalAt(
+    x: number,
+    z: number,
+    target = new THREE.Vector3(),
+  ): THREE.Vector3 {
+    const eps = 0.6;
+    const hL = this.getHeightAt(x - eps, z);
+    const hR = this.getHeightAt(x + eps, z);
+    const hD = this.getHeightAt(x, z - eps);
+    const hU = this.getHeightAt(x, z + eps);
+    return target.set(hL - hR, 2 * eps, hD - hU).normalize();
+  }
+
+  public getSlopeAt(x: number, z: number): number {
+    const n = this.getNormalAt(x, z);
+    return 1 - Math.max(0, Math.min(1, n.y));
+  }
+
+  public dispose(): void {
+    this.geometry.dispose();
+    this.material.dispose();
+    this.detailTexture.dispose();
+  }
+}

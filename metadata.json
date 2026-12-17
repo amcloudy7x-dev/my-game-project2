@@ -1,0 +1,5 @@
+{
+  "name": "Nature Asset Verification",
+  "description": "Minimal Three.js asset-testing scene for verifying GLTF geometry, materials, textures, and loading diagnostics.",
+  "requestFramePermissions": []
+}

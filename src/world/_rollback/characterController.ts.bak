@@ -1,0 +1,299 @@
+import * as THREE from 'three';
+import { resolveHorizontalObstacles } from './physics';
+import type { TerrainCollider } from './terrain';
+import type { ObstacleCollider } from './types';
+
+function createShadowDiscTexture(): THREE.CanvasTexture {
+  const size = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    const grad = ctx.createRadialGradient(
+      size / 2,
+      size / 2,
+      4,
+      size / 2,
+      size / 2,
+      size * 0.48,
+    );
+    grad.addColorStop(0, 'rgba(10, 14, 12, 0.55)');
+    grad.addColorStop(1, 'rgba(10, 14, 12, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, size, size);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function shortestAngleDiff(current: number, target: number): number {
+  let diff = (target - current + Math.PI) % (Math.PI * 2);
+  if (diff < 0) diff += Math.PI * 2;
+  return diff - Math.PI;
+}
+
+/**
+ * Third-person exploration controller.
+ * Uses a clearly identified temporary capsule placeholder since no character
+ * asset is included in public/assets/Nature.
+ */
+export class CharacterController {
+  public readonly group = new THREE.Group();
+  public readonly position = new THREE.Vector3(0, 0, 4);
+  public isGrounded = true;
+  public currentSpeed = 0;
+
+  private readonly bodyMesh: THREE.Mesh;
+  private readonly visorMesh: THREE.Mesh;
+  private readonly packMesh: THREE.Mesh;
+  private readonly shadowDisc: THREE.Mesh;
+  private readonly shadowTex: THREE.CanvasTexture;
+
+  private readonly radius = 0.36;
+  private readonly moveSpeed = 7.4;
+  private readonly sprintSpeed = 11.2;
+  private readonly jumpVelocity = 8.4;
+  private readonly gravity = -22.5;
+
+  private velocityY = 0;
+  private yaw = Math.PI;
+  private coyoteTimer = 0;
+
+  // Input states
+  private readonly keys = new Set<string>();
+  private joystickX = 0;
+  private joystickY = 0;
+  private jumpQueued = false;
+
+  private readonly moveDir = new THREE.Vector3();
+
+  constructor(terrain: TerrainCollider) {
+    this.group.name = 'TemporaryExplorationCapsule';
+
+    const capsuleGeo = new THREE.CapsuleGeometry(0.28, 0.72, 6, 12);
+    const capsuleMat = new THREE.MeshStandardMaterial({
+      color: 0x2f6d78,
+      roughness: 0.55,
+      metalness: 0.1,
+    });
+    this.bodyMesh = new THREE.Mesh(capsuleGeo, capsuleMat);
+    this.bodyMesh.position.y = 0.64;
+    this.bodyMesh.castShadow = true;
+    this.bodyMesh.receiveShadow = true;
+    this.group.add(this.bodyMesh);
+
+    // Visor indicates forward facing (+Z local)
+    const visorGeo = new THREE.BoxGeometry(0.32, 0.14, 0.16);
+    const visorMat = new THREE.MeshStandardMaterial({
+      color: 0xe6eff2,
+      roughness: 0.25,
+      metalness: 0.3,
+    });
+    this.visorMesh = new THREE.Mesh(visorGeo, visorMat);
+    this.visorMesh.position.set(0, 1.0, 0.22);
+    this.visorMesh.castShadow = true;
+    this.group.add(this.visorMesh);
+
+    // Small field pack on back (-Z local)
+    const packGeo = new THREE.BoxGeometry(0.34, 0.42, 0.18);
+    const packMat = new THREE.MeshStandardMaterial({
+      color: 0x8b6745,
+      roughness: 0.78,
+      metalness: 0.05,
+    });
+    this.packMesh = new THREE.Mesh(packGeo, packMat);
+    this.packMesh.position.set(0, 0.74, -0.26);
+    this.packMesh.castShadow = true;
+    this.group.add(this.packMesh);
+
+    // Soft contact shadow disc projected on terrain
+    this.shadowTex = createShadowDiscTexture();
+    const discGeo = new THREE.PlaneGeometry(1.15, 1.15);
+    const discMat = new THREE.MeshBasicMaterial({
+      map: this.shadowTex,
+      transparent: true,
+      depthWrite: false,
+      opacity: 0.7,
+    });
+    this.shadowDisc = new THREE.Mesh(discGeo, discMat);
+    this.shadowDisc.rotation.x = -Math.PI / 2;
+
+    this.resetToSpawn(terrain);
+  }
+
+  public getShadowDisc(): THREE.Mesh {
+    return this.shadowDisc;
+  }
+
+  public resetToSpawn(terrain: TerrainCollider): void {
+    const startX = 0;
+    const startZ = 3.5;
+    this.position.set(startX, terrain.getHeightAt(startX, startZ), startZ);
+    this.velocityY = 0;
+    this.isGrounded = true;
+    this.yaw = Math.PI;
+    this.group.position.copy(this.position);
+    this.group.rotation.y = this.yaw;
+  }
+
+  public setKey(code: string, pressed: boolean): void {
+    if (pressed) {
+      this.keys.add(code);
+      if (code === 'Space') this.jumpQueued = true;
+    } else {
+      this.keys.delete(code);
+    }
+  }
+
+  public setJoystick(x: number, y: number): void {
+    this.joystickX = x;
+    this.joystickY = y;
+  }
+
+  public triggerJump(): void {
+    this.jumpQueued = true;
+  }
+
+  public update(
+    delta: number,
+    cameraYaw: number,
+    terrain: TerrainCollider,
+    colliders: readonly ObstacleCollider[],
+  ): void {
+    const forwardInput =
+      (this.keys.has('KeyW') || this.keys.has('ArrowUp') ? 1 : 0) -
+      (this.keys.has('KeyS') || this.keys.has('ArrowDown') ? 1 : 0) -
+      this.joystickY;
+    const rightInput =
+      (this.keys.has('KeyD') || this.keys.has('ArrowRight') ? 1 : 0) -
+      (this.keys.has('KeyA') || this.keys.has('ArrowLeft') ? 1 : 0) +
+      this.joystickX;
+
+    const inputMag = Math.min(1, Math.hypot(forwardInput, rightInput));
+
+    if (inputMag > 0.05) {
+      const sinY = Math.sin(cameraYaw);
+      const cosY = Math.cos(cameraYaw);
+      // Camera forward in XZ is (-sinY, -cosY), camera right is (cosY, -sinY)
+      this.moveDir.set(
+        -sinY * forwardInput + cosY * rightInput,
+        0,
+        -cosY * forwardInput - sinY * rightInput,
+      );
+      if (this.moveDir.lengthSq() > 0.0001) {
+        this.moveDir.normalize();
+      }
+
+      const sprint =
+        this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+      const targetSpeed = (sprint ? this.sprintSpeed : this.moveSpeed) * inputMag;
+      this.currentSpeed = THREE.MathUtils.damp(
+        this.currentSpeed,
+        targetSpeed,
+        12,
+        delta,
+      );
+
+      // Smoothly rotate character toward movement direction
+      const targetYaw = Math.atan2(this.moveDir.x, this.moveDir.z);
+      const diff = shortestAngleDiff(this.yaw, targetYaw);
+      this.yaw += diff * (1 - Math.exp(-12 * delta));
+    } else {
+      this.currentSpeed = THREE.MathUtils.damp(this.currentSpeed, 0, 14, delta);
+    }
+
+    // Apply horizontal velocity with slope resistance
+    if (this.currentSpeed > 0.02) {
+      const stepX = this.moveDir.x * this.currentSpeed * delta;
+      const stepZ = this.moveDir.z * this.currentSpeed * delta;
+      const nextX = this.position.x + stepX;
+      const nextZ = this.position.z + stepZ;
+
+      const curH = terrain.getHeightAt(this.position.x, this.position.z);
+      const nextH = terrain.getHeightAt(nextX, nextZ);
+      const stepDist = Math.hypot(stepX, stepZ) || 0.001;
+      const climbRatio = (nextH - curH) / stepDist;
+
+      // Prevent walking straight up near-vertical cliffs
+      if (climbRatio < 0.95) {
+        this.position.x = nextX;
+        this.position.z = nextZ;
+      }
+    }
+
+    // Keep inside playable world bounds with comfortable rim margin
+    const limit = terrain.getWorldHalfSize() - 6;
+    this.position.x = THREE.MathUtils.clamp(this.position.x, -limit, limit);
+    this.position.z = THREE.MathUtils.clamp(this.position.z, -limit, limit);
+
+    // Resolve horizontal collision with trees & boulders
+    resolveHorizontalObstacles(this.position, this.radius, colliders);
+
+    // Vertical physics & jumping with coyote time
+    if (this.isGrounded) {
+      this.coyoteTimer = 0.12;
+    } else {
+      this.coyoteTimer = Math.max(0, this.coyoteTimer - delta);
+    }
+
+    if (this.jumpQueued && this.coyoteTimer > 0) {
+      this.velocityY = this.jumpVelocity;
+      this.isGrounded = false;
+      this.coyoteTimer = 0;
+    }
+    this.jumpQueued = false;
+
+    this.velocityY += this.gravity * delta;
+    this.position.y += this.velocityY * delta;
+
+    const groundY = terrain.getHeightAt(this.position.x, this.position.z);
+    if (this.position.y <= groundY) {
+      this.position.y = groundY;
+      this.velocityY = 0;
+      this.isGrounded = true;
+    } else if (this.position.y - groundY > 0.15) {
+      this.isGrounded = false;
+    }
+
+    // Subtle walk bob on capsule body when moving on ground
+    const bob =
+      this.isGrounded && this.currentSpeed > 0.4
+        ? Math.abs(Math.sin(performance.now() * 0.011)) * 0.045
+        : 0;
+
+    this.group.position.set(
+      this.position.x,
+      this.position.y + bob,
+      this.position.z,
+    );
+    this.group.rotation.y = this.yaw;
+
+    this.shadowDisc.position.set(
+      this.position.x,
+      groundY + 0.025,
+      this.position.z,
+    );
+    const heightAboveGround = Math.max(0, this.position.y - groundY);
+    const shadowScale = Math.max(0.55, 1 - heightAboveGround * 0.14);
+    this.shadowDisc.scale.setScalar(shadowScale);
+    (this.shadowDisc.material as THREE.MeshBasicMaterial).opacity = Math.max(
+      0.2,
+      0.65 - heightAboveGround * 0.14,
+    );
+  }
+
+  public dispose(): void {
+    this.bodyMesh.geometry.dispose();
+    (this.bodyMesh.material as THREE.Material).dispose();
+    this.visorMesh.geometry.dispose();
+    (this.visorMesh.material as THREE.Material).dispose();
+    this.packMesh.geometry.dispose();
+    (this.packMesh.material as THREE.Material).dispose();
+    this.shadowDisc.geometry.dispose();
+    (this.shadowDisc.material as THREE.Material).dispose();
+    this.shadowTex.dispose();
+  }
+}

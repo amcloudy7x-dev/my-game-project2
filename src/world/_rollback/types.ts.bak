@@ -1,0 +1,117 @@
+export type GraphicsQuality = 'low' | 'medium' | 'high';
+
+export type RegionId =
+  | 'dense-forest'
+  | 'open-woodland'
+  | 'grassland'
+  | 'rocky-highlands'
+  | 'clearing';
+
+export interface WorldConfig {
+  worldSize: number;
+  terrainHeight: number;
+  treeDensity: number;
+  grassDensity: number;
+  flowerDensity: number;
+  rockDensity: number;
+  forestRegionSize: number;
+  seed: number;
+  graphicsQuality: GraphicsQuality;
+  sunAzimuth: number;
+  sunElevation: number;
+}
+
+export const DEFAULT_WORLD_CONFIG: WorldConfig = {
+  worldSize: 240,
+  terrainHeight: 16,
+  treeDensity: 1.0,
+  grassDensity: 1.0,
+  flowerDensity: 1.0,
+  rockDensity: 1.0,
+  forestRegionSize: 1.0,
+  seed: 2026,
+  graphicsQuality: 'medium',
+  sunAzimuth: 44,
+  sunElevation: 46,
+};
+
+export interface QualityProfile {
+  terrainSegments: number;
+  shadowsEnabled: boolean;
+  shadowMapSize: number;
+  maxPixelRatio: number;
+  densityScale: number;
+  treeDrawDistance: number;
+  detailDrawDistance: number;
+  chunkGridCount: number;
+  fogDensity: number;
+}
+
+export const QUALITY_PROFILES: Record<GraphicsQuality, QualityProfile> = {
+  low: {
+    terrainSegments: 96,
+    shadowsEnabled: false,
+    shadowMapSize: 512,
+    maxPixelRatio: 1,
+    densityScale: 0.45,
+    treeDrawDistance: 125,
+    detailDrawDistance: 52,
+    chunkGridCount: 4,
+    fogDensity: 0.011,
+  },
+  medium: {
+    terrainSegments: 144,
+    shadowsEnabled: true,
+    shadowMapSize: 1024,
+    maxPixelRatio: 1.5,
+    densityScale: 0.85,
+    treeDrawDistance: 185,
+    detailDrawDistance: 84,
+    chunkGridCount: 4,
+    fogDensity: 0.0085,
+  },
+  high: {
+    terrainSegments: 192,
+    shadowsEnabled: true,
+    shadowMapSize: 2048,
+    maxPixelRatio: 2,
+    densityScale: 1.25,
+    treeDrawDistance: 260,
+    detailDrawDistance: 125,
+    chunkGridCount: 5,
+    fogDensity: 0.007,
+  },
+};
+
+export interface RegionSample {
+  dominant: RegionId;
+  label: string;
+  denseForest: number;
+  openWoodland: number;
+  grassland: number;
+  rockyHighlands: number;
+  clearing: number;
+  pathFactor: number;
+  pathDistance: number;
+}
+
+export interface ObstacleCollider {
+  x: number;
+  z: number;
+  radius: number;
+  height: number;
+  minY: number;
+}
+
+export interface WorldLoadProgress {
+  stage: string;
+  percent: number;
+  loadedAssets: number;
+  totalAssets: number;
+  instanceCount: number;
+  missingAssets: string[];
+  failedAssets: string[];
+  currentAsset?: string | null;
+  contextLost?: boolean;
+  fatalError?: string | null;
+}

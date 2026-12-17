@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Survival Island</string>
+    <string name="title_activity_main">Survival Island</string>
+    <string name="package_name">com.survivalisland.world</string>
+    <string name="custom_url_scheme">com.survivalisland.world</string>
+</resources>

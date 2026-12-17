@@ -1,0 +1,176 @@
+import * as THREE from 'three';
+import { smoothstep, ValueNoise2D } from './noise';
+import type { RegionId, RegionSample, WorldConfig } from './types';
+
+export interface PathPoint {
+  x: number;
+  z: number;
+  tangentX: number;
+  tangentZ: number;
+}
+
+const REGION_LABELS: Record<RegionId, string> = {
+  'dense-forest': 'Dense Forest',
+  'open-woodland': 'Open Woodland',
+  grassland: 'Flower Grassland',
+  'rocky-highlands': 'Rocky Highlands',
+  clearing: 'Forest Clearing',
+};
+
+export class WorldRegionMap {
+  private readonly noise: ValueNoise2D;
+  private readonly config: WorldConfig;
+  private readonly pathSamples: PathPoint[] = [];
+  private readonly clearingCenters: Array<{ x: number; z: number; r: number }> =
+    [];
+
+  constructor(config: WorldConfig) {
+    this.config = config;
+    this.noise = new ValueNoise2D(config.seed + 101);
+
+    const half = config.worldSize * 0.5;
+
+    // 3 deliberate scenic clearings: central spawn clearing, southern meadow clearing, northern glade
+    this.clearingCenters = [
+      { x: 0, z: 0, r: 16 },
+      { x: half * 0.34, z: -half * 0.32, r: 13 },
+      { x: -half * 0.28, z: half * 0.38, r: 12 },
+    ];
+
+    // Build winding dirt paths connecting clearings and regions using Catmull-Rom splines
+    const splines = [
+      // Main north-south winding path through central clearing
+      new THREE.CatmullRomCurve3([
+        new THREE.Vector3(-half * 0.14, 0, half * 0.72),
+        new THREE.Vector3(-half * 0.24, 0, half * 0.38),
+        new THREE.Vector3(-half * 0.06, 0, half * 0.16),
+        new THREE.Vector3(0, 0, 0),
+        new THREE.Vector3(half * 0.16, 0, -half * 0.18),
+        new THREE.Vector3(half * 0.34, 0, -half * 0.32),
+        new THREE.Vector3(half * 0.55, 0, -half * 0.62),
+      ]),
+      // East-west trail from open woodland through central clearing toward rocky highlands
+      new THREE.CatmullRomCurve3([
+        new THREE.Vector3(half * 0.68, 0, half * 0.18),
+        new THREE.Vector3(half * 0.38, 0, half * 0.1),
+        new THREE.Vector3(0, 0, 0),
+        new THREE.Vector3(-half * 0.3, 0, -half * 0.14),
+        new THREE.Vector3(-half * 0.64, 0, -half * 0.38),
+      ]),
+    ];
+
+    for (const spline of splines) {
+      const steps = 110;
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const p = spline.getPoint(t);
+        const tan = spline.getTangent(t);
+        this.pathSamples.push({
+          x: p.x,
+          z: p.z,
+          tangentX: tan.x,
+          tangentZ: tan.z,
+        });
+      }
+    }
+  }
+
+  public getPathSamples(): readonly PathPoint[] {
+    return this.pathSamples;
+  }
+
+  public getClearingCenters(): ReadonlyArray<{ x: number; z: number; r: number }> {
+    return this.clearingCenters;
+  }
+
+  public sample(x: number, z: number): RegionSample {
+    const half = this.config.worldSize * 0.5;
+    const scale = 1 / Math.max(half * 0.65 * this.config.forestRegionSize, 25);
+
+    // Domain-warped coordinates so region boundaries curve organically
+    const warpX = this.noise.fbm(x * scale * 0.75 + 11.3, z * scale * 0.75 - 4.7, 3) * 26;
+    const warpZ = this.noise.fbm(x * scale * 0.75 - 8.1, z * scale * 0.75 + 15.9, 3) * 26;
+    const wx = x + warpX;
+    const wz = z + warpZ;
+
+    // Directional & noise-blended macro zones:
+    // North / North-East: Dense Forest
+    // East / South-East: Open Woodland
+    // South: Flower Grassland
+    // West / North-West: Rocky Highlands
+    const nx = wx / half;
+    const nz = wz / half;
+    const macroNoise = this.noise.fbm(wx * scale, wz * scale, 3) * 0.45;
+
+    let denseForest = smoothstep(-0.15, 0.55, -nz * 0.75 + nx * 0.35 + macroNoise);
+    let rockyHighlands = smoothstep(0.05, 0.65, -nx * 0.8 - nz * 0.35 - macroNoise * 0.7);
+    let grassland = smoothstep(-0.1, 0.55, nz * 0.85 - nx * 0.2 - macroNoise * 0.6);
+    let openWoodland = smoothstep(0.0, 0.6, nx * 0.7 + nz * 0.25 + macroNoise * 0.5);
+
+    // Ensure baseline open woodland presence so no dead zones exist
+    openWoodland = Math.max(openWoodland, 0.22);
+
+    // Compute smooth clearing mask
+    let clearing = 0;
+    for (const c of this.clearingCenters) {
+      const dist = Math.hypot(x - c.x, z - c.z);
+      const cf = 1 - smoothstep(c.r * 0.55, c.r * 1.35, dist);
+      clearing = Math.max(clearing, cf);
+    }
+
+    // Clearings suppress dense forest & highlands locally
+    denseForest *= 1 - clearing * 0.92;
+    rockyHighlands *= 1 - clearing * 0.85;
+
+    // Nearest winding path distance
+    let minPathDistSq = Infinity;
+    for (let i = 0; i < this.pathSamples.length; i++) {
+      const ps = this.pathSamples[i];
+      const dx = x - ps.x;
+      const dz = z - ps.z;
+      const dSq = dx * dx + dz * dz;
+      if (dSq < minPathDistSq) minPathDistSq = dSq;
+    }
+    const pathDistance = Math.sqrt(minPathDistSq);
+    const pathFactor = 1 - smoothstep(1.8, 4.4, pathDistance);
+
+    // Normalize regional weights
+    const sum =
+      denseForest + openWoodland + grassland + rockyHighlands + clearing + 0.0001;
+    denseForest /= sum;
+    openWoodland /= sum;
+    grassland /= sum;
+    rockyHighlands /= sum;
+    clearing /= sum;
+
+    let dominant: RegionId = 'open-woodland';
+    let best = openWoodland;
+    if (clearing > 0.35) {
+      dominant = 'clearing';
+      best = clearing;
+    }
+    if (denseForest > best) {
+      dominant = 'dense-forest';
+      best = denseForest;
+    }
+    if (grassland > best) {
+      dominant = 'grassland';
+      best = grassland;
+    }
+    if (rockyHighlands > best) {
+      dominant = 'rocky-highlands';
+    }
+
+    return {
+      dominant,
+      label: REGION_LABELS[dominant],
+      denseForest,
+      openWoodland,
+      grassland,
+      rockyHighlands,
+      clearing,
+      pathFactor,
+      pathDistance,
+    };
+  }
+}
